@@ -176,6 +176,18 @@ class PyTorchInference(Inference):
                 self.kv_cache[module] = self.kv_cache[module][source_indices].detach()
 
 
+class FullSequenceInference(Inference):
+    def __init__(self, model: "Whisper", initial_token_length: int):
+        self.model = model
+        self.initial_token_length = initial_token_length
+
+    def logits(self, tokens: Tensor, audio_features: Tensor) -> Tensor:
+        return self.model.logits(tokens, audio_features)
+
+    def rearrange_kv_cache(self, source_indices) -> None:
+        return
+
+
 class SequenceRanker:
     def rank(
         self, tokens: List[List[Tensor]], sum_logprobs: List[List[float]]
@@ -537,7 +549,10 @@ class DecodingTask:
         self.sot_index: int = self.initial_tokens.index(tokenizer.sot)
 
         # inference: implements the forward pass through the decoder, including kv caching
-        self.inference = PyTorchInference(model, len(self.initial_tokens))
+        if hasattr(model, "create_inference"):
+            self.inference = model.create_inference(len(self.initial_tokens))
+        else:
+            self.inference = PyTorchInference(model, len(self.initial_tokens))
 
         # sequence ranker: implements how to rank a group of sampled sequences
         self.sequence_ranker = MaximumLikelihoodRanker(options.length_penalty)
