@@ -484,11 +484,36 @@ def transcribe(
                 if last_word_end is not None:
                     last_speech_timestamp = last_word_end
 
-            if verbose:
+            should_print_timestamps = verbose or (verbose is False and word_timestamps)
+            if should_print_timestamps:
+                def emit(line: str) -> None:
+                    safe_line = make_safe(line)
+                    if verbose is False:
+                        tqdm.tqdm.write(safe_line)
+                    else:
+                        print(safe_line)
+
                 for segment in current_segments:
                     start, end, text = segment["start"], segment["end"], segment["text"]
                     line = f"[{format_timestamp(start)} --> {format_timestamp(end)}] {text}"
-                    print(make_safe(line))
+                    emit(line)
+
+                    if word_timestamps:
+                        words = segment.get("words") or []
+                        for w in words:
+                            word = (w.get("word") or "").strip()
+                            if not word:
+                                continue
+                            w_start = w.get("start")
+                            w_end = w.get("end")
+                            if w_start is None or w_end is None:
+                                continue
+                            prob = w.get("probability")
+                            if prob is None:
+                                w_line = f"  [{format_timestamp(w_start)} --> {format_timestamp(w_end)}] {word}"
+                            else:
+                                w_line = f"  [{format_timestamp(w_start)} --> {format_timestamp(w_end)}] {word} ({prob:.2f})"
+                            emit(w_line)
 
             # if a segment is instantaneous or does not contain text, clear it
             for i, segment in enumerate(current_segments):
