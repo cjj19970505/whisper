@@ -198,6 +198,7 @@ def transcribe(
 
         for t in temperatures:
             kwargs = {**decode_options}
+            kwargs["verbose"] = bool(verbose)
             if t > 0:
                 # disable beam_size and patience when t > 0
                 kwargs.pop("beam_size", None)
@@ -303,6 +304,12 @@ def transcribe(
 
             result: DecodingResult = decode_with_fallback(mel_segment)
             tokens = torch.tensor(result.tokens)
+
+            if verbose:
+                token_strings = [
+                    tokenizer.decode_with_timestamps([token]) for token in result.tokens
+                ]
+                print(f"Decoded tokens: {token_strings}")
 
             if no_speech_threshold is not None:
                 # no voice activity check
@@ -536,7 +543,21 @@ def transcribe(
 
             if not condition_on_previous_text or result.temperature > 0.5:
                 # do not feed the prompt tokens if a high temperature was used
-                prompt_reset_since = len(all_tokens)
+                if not condition_on_previous_text:
+                    prompt_reset_since = len(all_tokens)
+                    if verbose:
+                        print(
+                            "prompt_reset_since reset to "
+                            f"{prompt_reset_since}: condition_on_previous_text is False"
+                        )
+                else:
+                    prompt_reset_since = len(all_tokens)
+                    if verbose:
+                        print(
+                            "prompt_reset_since reset to "
+                            f"{prompt_reset_since}: decoder temperature "
+                            f"{result.temperature} exceeded 0.5"
+                        )
 
             # update progress bar
             pbar.update(min(content_frames, seek) - previous_seek)

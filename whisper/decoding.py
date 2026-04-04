@@ -112,6 +112,7 @@ class DecodingOptions:
 
     # implementation details
     fp16: bool = True  # use fp16 for most of the calculation
+    verbose: bool = False  # print decoder token traces for debugging
 
 
 @dataclass(frozen=True)
@@ -750,6 +751,13 @@ class DecodingTask:
 
         # call the main sampling loop
         tokens, sum_logprobs, no_speech_probs = self._main_loop(audio_features, tokens)
+
+        if self.options.verbose:
+            raw_token_strings = [
+                [self.tokenizer.decode_with_timestamps([token]) for token in sequence]
+                for sequence in tokens.tolist()
+            ]
+            print(f"Raw decoded tokens: {raw_token_strings}")
 
         # reshape the tensors to have (n_audio, n_group) as the first two dimensions
         audio_features = audio_features[:: self.n_group]
