@@ -10,13 +10,27 @@ from typing import Deque, Optional
 import numpy as np
 import soundcard as sc
 import torch
+import tqdm
 
 from . import _MODELS, _download
-from .audio import CHUNK_LENGTH, N_SAMPLES, SAMPLE_RATE, log_mel_spectrogram, pad_or_trim
-
-
+from .audio import CHUNK_LENGTH, N_SAMPLES, SAMPLE_RATE, N_FFT, HOP_LENGTH, CHUNK_LENGTH, N_FRAMES, N_SAMPLES_PER_TOKEN, FRAMES_PER_SECOND, TOKENS_PER_SECOND, log_mel_spectrogram, pad_or_trim
+from .model import Whisper
+from .tokenizer import LANGUAGES, TO_LANGUAGE_CODE, get_tokenizer
+from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from .utils import (
+    exact_div,
+    format_timestamp,
+    get_end,
+    get_writer,
+    make_safe,
+    optional_float,
+    optional_int,
+    str2bool,
+)
+from .decoding import DecodingOptions, DecodingResult, SuppressBlank, SuppressTokens, ApplyTimestampRules
 _NUMPY_FROMSTRING = np.fromstring
-
+import time
+from .tokenizer import Tokenizer
 
 def _patch_soundcard_numpy() -> None:
     if os.name != "nt":
@@ -37,6 +51,11 @@ def _patch_soundcard_numpy() -> None:
         return _NUMPY_FROMSTRING(buffer, dtype=dtype, count=count, sep=sep)
 
     mediafoundation.numpy.fromstring = _compat_fromstring
+    warnings.filterwarnings(
+        "ignore",
+        message="data discontinuity in recording",
+        category=mediafoundation.SoundcardRuntimeWarning,
+    )
 
 
 _patch_soundcard_numpy()
@@ -49,6 +68,35 @@ class AudioSampleView:
     actual_start: int
     actual_end: int
     samples: np.ndarray
+
+    def get_from(self, start: int) -> "AudioSampleView":
+        new_requested_start = max(start, self.requested_start)
+        new_actual_start = max(start, self.actual_start)
+        sample_offset = max(0, new_actual_start - self.actual_start)
+
+        return AudioSampleView(
+            requested_start=new_requested_start,
+            requested_end=self.requested_end,
+            actual_start=new_actual_start,
+            actual_end=self.actual_end,
+            samples=self.samples[sample_offset:],
+        )
+
+    def get_latest_samples(self, sample_num: int) -> "AudioSampleView":
+        if sample_num < 0:
+            raise ValueError("sample_num must be >= 0")
+
+        new_actual_start = max(self.actual_start, self.actual_end - sample_num)
+        new_requested_start = max(self.requested_start, self.requested_end - sample_num)
+        sample_offset = max(0, new_actual_start - self.actual_start)
+
+        return AudioSampleView(
+            requested_start=new_requested_start,
+            requested_end=self.requested_end,
+            actual_start=new_actual_start,
+            actual_end=self.actual_end,
+            samples=self.samples[sample_offset:],
+        )
 
 
 class AudioSampleBuffer:
@@ -173,6 +221,16 @@ class AudioSampleBuffer:
                 samples=samples,
             )
 
+    def get_latest_samples(self, sample_num: int) -> AudioSampleView:
+        if sample_num < 0:
+            raise ValueError("sample_num must be >= 0")
+
+        with self._condition:
+            requested_end = self._next_offset
+            requested_start = max(0, requested_end - sample_num)
+
+        return self.get_samples(requested_start, requested_end)
+
 
 class LoopbackRecorder:
     def __init__(
@@ -211,6 +269,9 @@ class LoopbackRecorder:
 
     def get_samples(self, requested_start: int, requested_end: int) -> AudioSampleView:
         return self.buffer.get_samples(requested_start, requested_end)
+
+    def get_latest_samples(self, sample_num: int) -> AudioSampleView:
+        return self.buffer.get_latest_samples(sample_num)
 
     def _run(self) -> None:
         try:
@@ -357,35 +418,209 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
         f"buffer_seconds={args.max_buffer_seconds} time_unit_hz={time_unit_hz} n_mels={n_mels}"
     )
 
-    step_index = 0
+    dtype = torch.float16 if args.fp16 else torch.float32
+
+    from . import load_model
+
+    device = args.device
+    model: Whisper = load_model(args.model, device=args.device, download_root=args.model_dir)
+    task = args.task
+    language = args.language or "en"
+
+    tokenizer = get_tokenizer(
+        model.is_multilingual,
+        num_languages=model.num_languages,
+        language=language,
+        task=task,
+    )
+    # recorder.wait_for_offset(N_SAMPLES / 5)
+
+    reencode_interval = 1.5
+    tolerable_delay = 1.0
+    def delay_to_window(delay: float) -> float:
+        if delay > tolerable_delay:
+            return tolerable_delay
+        else:
+            return request_window
     try:
+        previous_tokens:np.ndarray = None
+        all_tokens = torch.tensor(list(tokenizer.sot_sequence)).repeat([1, 1]).to(device)
+        
+        previous_audio_view:AudioSampleView|None = None
+        request_window = N_SAMPLES
         while True:
-            requested_end = request_start + request_window
-            recorder.wait_for_offset(requested_end)
-            audio_view = recorder.get_samples(request_start, requested_end)
+            start_time = time.time()
+
+            audio_view:AudioSampleView = recorder.get_latest_samples(request_window)
+            if isinstance(previous_tokens, np.ndarray):
+                timestamp_tokens = previous_tokens[previous_tokens >= tokenizer.timestamp_begin]
+                if timestamp_tokens.shape[0] > 0:
+                    displayed_sample_time = (np.max(timestamp_tokens - tokenizer.timestamp_begin) * precision) * SAMPLE_RATE + previous_audio_view.actual_start
+                    max_possible_delay = (audio_view.actual_end - displayed_sample_time) / SAMPLE_RATE
+                    print(f"Delay: {max_possible_delay}")
+                    window = delay_to_window(max_possible_delay)
+                    audio_view = audio_view.get_latest_samples(int(window * SAMPLE_RATE))
+
+            if isinstance(previous_tokens, np.ndarray):
+                if previous_audio_view.actual_start == audio_view.actual_start and previous_audio_view.actual_end < audio_view.actual_end:
+                    is_last_token_eot = (previous_tokens[:, -1] == tokenizer.eot).item()
+                    if is_last_token_eot:
+                        all_tokens = torch.tensor(previous_tokens[:,:-1])
+                    else:
+                        all_tokens = torch.tensor(previous_tokens)
+                else:
+                    is_last_token_eot = (previous_tokens[:, -1] == tokenizer.eot).item()
+                    if is_last_token_eot:
+                        all_tokens = previous_tokens[:,:-1]
+                    else:
+                        all_tokens = np.array(previous_tokens)
+                    timestamp_tokens = all_tokens >= tokenizer.timestamp_begin
+                    timestamp_token_indices = np.where(timestamp_tokens)
+                    precision = CHUNK_LENGTH / model.dims.n_audio_ctx
+
+                    timestamps_in_sec_relative_to_sequence_start = (all_tokens[timestamp_tokens]-tokenizer.timestamp_begin) * precision
+                    start_timestamps_in_sec_relative_to_sequence_start = timestamps_in_sec_relative_to_sequence_start[0::2]
+                    end_timestamps_in_sec_relative_to_sequence_start = timestamps_in_sec_relative_to_sequence_start[1::2]
+
+                    
+
+                    start_timestamps_in_samples = (start_timestamps_in_sec_relative_to_sequence_start * SAMPLE_RATE + previous_audio_view.actual_start).astype(np.int64)
+                     
+                    keep_scale = 0.5
+                    keep_scale_t = (audio_view.actual_end + audio_view.actual_start) * keep_scale
+                    vvv = (start_timestamps_in_samples - keep_scale_t).astype(np.int64)
+
+                    if ((start_timestamps_in_samples <= audio_view.actual_end) & (start_timestamps_in_samples >= audio_view.actual_start)).any().item():
+                    
+                        vvv[(start_timestamps_in_samples > audio_view.actual_end) | (start_timestamps_in_samples < audio_view.actual_start)] = np.iinfo(np.int32).max
+
+                        new_start_token_indice = timestamp_token_indices[1][np.argmin(np.abs(start_timestamps_in_samples - keep_scale_t))*2]
+                        start_timestamp_offset = all_tokens[:, new_start_token_indice] - tokenizer.timestamp_begin
+
+                        new_all_tokens = np.tile(np.array(list(tokenizer.sot_sequence)), [all_tokens.shape[0],1])
+                        new_all_tokens = np.concatenate([new_all_tokens, all_tokens[:, new_start_token_indice:]], axis=-1)
+                        offseted_timestamps = new_all_tokens[(new_all_tokens >= tokenizer.timestamp_begin)] - start_timestamp_offset
+                        new_all_tokens[(new_all_tokens >= tokenizer.timestamp_begin)] = offseted_timestamps
+
+                        new_audio_view_start = (start_timestamp_offset * precision * SAMPLE_RATE).astype(np.int64).item() + previous_audio_view.actual_start
+                        audio_view = audio_view.get_from(new_audio_view_start)
+                        
+                    else:
+                        new_all_tokens = np.tile(np.array(list(tokenizer.sot_sequence)), [all_tokens.shape[0],1])
+                    all_tokens = torch.tensor(new_all_tokens)
+            else:
+                all_tokens = torch.tensor(list(tokenizer.sot_sequence)).repeat([1, 1])
+
+            all_tokens = all_tokens.to(device)
 
             mel_input = pad_or_trim(audio_view.samples, length=N_SAMPLES)
-            mel = log_mel_spectrogram(mel_input, n_mels=n_mels)
-            rms = (
-                float(np.sqrt(np.mean(np.square(audio_view.samples))))
-                if audio_view.samples.size
-                else 0.0
+            mel = log_mel_spectrogram(mel_input, n_mels=n_mels).to(device)
+            if dtype == torch.float16:
+                mel = mel.half()
+            mel = mel.unsqueeze(0)
+            
+            with torch.no_grad():
+                before = time.time()
+                audio_features = model.encoder(mel)
+                encoder_time_span = time.time() - before
+                print(f"Encoder time took: {encoder_time_span}")
+
+            sample_len = model.dims.n_text_ctx
+            kv_cache, hooks = model.install_kv_cache_hooks()
+
+            def _get_suppress_tokens() -> Tuple[int]:
+                suppress_tokens = "-1"
+
+                if isinstance(suppress_tokens, str):
+                    suppress_tokens = [int(t) for t in suppress_tokens.split(",")]
+
+                if -1 in suppress_tokens:
+                    suppress_tokens = [t for t in suppress_tokens if t >= 0]
+                    suppress_tokens.extend(tokenizer.non_speech_tokens)
+                elif suppress_tokens is None or len(suppress_tokens) == 0:
+                    suppress_tokens = []  # interpret empty string as an empty list
+                else:
+                    assert isinstance(suppress_tokens, list), "suppress_tokens must be a list"
+
+                suppress_tokens.extend(
+                    [
+                        tokenizer.transcribe,
+                        tokenizer.translate,
+                        tokenizer.sot,
+                        tokenizer.sot_prev,
+                        tokenizer.sot_lm,
+                    ]
+                )
+                if tokenizer.no_speech is not None:
+                    # no-speech probability is collected separately
+                    suppress_tokens.append(tokenizer.no_speech)
+                return tuple(sorted(set(suppress_tokens)))
+
+            sample_begin = len(tokenizer.sot_sequence)
+            logit_filters = []
+            logit_filters.append(SuppressBlank(tokenizer, sample_begin))
+            logit_filters.append(SuppressTokens(_get_suppress_tokens()))
+            precision = CHUNK_LENGTH / model.dims.n_audio_ctx  # usually 0.02 seconds
+            max_initial_timestamp_index = None
+            max_initial_timestamp = 1.0
+            max_initial_timestamp_index = round(max_initial_timestamp / precision)
+            logit_filters.append(
+                ApplyTimestampRules(
+                    tokenizer, sample_begin, max_initial_timestamp_index
+                )
             )
 
-            step_index += 1
-            print(
-                f"[mel] step={step_index} "
-                f"requested=[{audio_view.requested_start},{audio_view.requested_end}) "
-                f"actual=[{audio_view.actual_start},{audio_view.actual_end}) "
-                f"time_unit_hz={time_unit_hz} rms={rms:.5f} mel_shape={tuple(mel.shape)}"
-            )
+            print("Start decoding...")
+            for i in range(sample_len):
+                if i == 0:
+                    input_token = all_tokens
+                else:
+                    input_token = all_tokens[:, -1:]
 
-            request_start += request_step
-            if args.max_steps is not None and step_index >= args.max_steps:
-                break
+                with torch.no_grad():
+                    before = time.time()
+                    logits = model.decoder(input_token, audio_features, kv_cache) # 1st run without full token, and no token th
+                    decoder_time_span = time.time() - before
+                logits = logits[:, -1]
+
+                for logit_filter in logit_filters:
+                    logit_filter.apply(logits, input_token)
+
+                token = torch.argmax(logits, dim=-1, keepdim=True)
+                all_tokens = torch.concat([all_tokens, token], dim=-1)
+
+                decoded_token_batches = [tokenizer.decode_with_timestamps(token_batch) for token_batch in all_tokens.tolist()]
+
+                for batch in decoded_token_batches:
+                    print(f"({decoder_time_span}){batch}")
+
+                any_sequence_ended = (all_tokens[:, -1] == tokenizer.eot).any().sum().item() > 0
+                interval = time.time() - start_time
+                if any_sequence_ended:
+                    break
+
+                if (interval >= reencode_interval):
+                    
+                    new_audio_view = recorder.get_latest_samples(request_window)
+
+                    thread_hold = 1e-3
+                    if new_audio_view.actual_start < audio_view.actual_end:
+                        if np.max(np.abs(new_audio_view.samples[(audio_view.actual_end - new_audio_view.actual_start) :])).item() < thread_hold:
+                            print("No sound, Waiting....")
+                        else:
+                            break
+
+            previous_audio_view = audio_view
+            previous_tokens = all_tokens.cpu().numpy()
+            
+            for hook in hooks:
+                hook.remove()
+            
     finally:
         recorder.stop()
         recorder.join()
+        
+    
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -411,6 +646,9 @@ def build_parser() -> argparse.ArgumentParser:
     parser.add_argument("--max_buffer_seconds", type=int, default=120)
     parser.add_argument("--exclusive_mode", action="store_true")
     parser.add_argument("--max_steps", type=int, default=None)
+    parser.add_argument("--fp16", type=str2bool, default=True, help="whether to perform inference in fp16; True by default")
+    parser.add_argument("--task", type=str, default="transcribe", choices=["transcribe", "translate"], help="whether to perform X->X speech recognition ('transcribe') or X->English translation ('translate')")
+    parser.add_argument("--language", type=str, default=None, choices=sorted(LANGUAGES.keys()) + sorted([k.title() for k in TO_LANGUAGE_CODE.keys()]), help="language spoken in the audio, specify None to perform language detection")
     return parser
 
 
