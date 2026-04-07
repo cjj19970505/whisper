@@ -16,7 +16,7 @@ from . import _MODELS, _download
 from .audio import CHUNK_LENGTH, N_SAMPLES, SAMPLE_RATE, N_FFT, HOP_LENGTH, CHUNK_LENGTH, N_FRAMES, N_SAMPLES_PER_TOKEN, FRAMES_PER_SECOND, TOKENS_PER_SECOND, log_mel_spectrogram, pad_or_trim
 from .model import Whisper
 from .tokenizer import LANGUAGES, TO_LANGUAGE_CODE, get_tokenizer
-from typing import TYPE_CHECKING, List, Optional, Tuple, Union
+from typing import TYPE_CHECKING, Dict, Iterable, List, Optional, Sequence, Tuple, Union
 from .utils import (
     exact_div,
     format_timestamp,
@@ -26,11 +26,13 @@ from .utils import (
     optional_float,
     optional_int,
     str2bool,
+    compression_ratio
 )
-from .decoding import DecodingOptions, DecodingResult, SuppressBlank, SuppressTokens, ApplyTimestampRules
+from .decoding import DecodingOptions, DecodingResult, SuppressBlank, SuppressTokens, ApplyTimestampRules, MaximumLikelihoodRanker
 _NUMPY_FROMSTRING = np.fromstring
 import time
 from .tokenizer import Tokenizer
+
 
 def _patch_soundcard_numpy() -> None:
     if os.name != "nt":
@@ -408,6 +410,8 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
     )
     recorder.start()
 
+    recorder.wait_for_offset(10 * SAMPLE_RATE)
+
     time_unit_hz = recorder.get_time_unit_hz()
     request_window = max(1, round(args.window_seconds * time_unit_hz))
     request_step = max(1, round(args.step_seconds * time_unit_hz))
@@ -436,21 +440,25 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
     # recorder.wait_for_offset(N_SAMPLES / 5)
 
     reencode_interval = 1.5
-    tolerable_delay = 1.0
-    def delay_to_window(delay: float) -> float:
+    tolerable_delay = 3
+    request_window = N_SAMPLES
+
+    beam_size = 5
+
+    def get_window(delay: float) -> float:
         if delay > tolerable_delay:
             return tolerable_delay
         else:
             return request_window
     try:
         previous_tokens:np.ndarray = None
-        all_tokens = torch.tensor(list(tokenizer.sot_sequence)).repeat([1, 1]).to(device)
+        
+        # all_tokens = torch.tensor(list(tokenizer.sot_sequence)).repeat([beam_size, 1]).to(device)
+        # sequence_lens: np.ndarray = np.tile(np.array(len(tokenizer.sot_sequence), dtype=np.int64), beam_size)
         
         previous_audio_view:AudioSampleView|None = None
-        request_window = N_SAMPLES
         while True:
             start_time = time.time()
-
             audio_view:AudioSampleView = recorder.get_latest_samples(request_window)
             if isinstance(previous_tokens, np.ndarray):
                 timestamp_tokens = previous_tokens[previous_tokens >= tokenizer.timestamp_begin]
@@ -458,7 +466,7 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                     displayed_sample_time = (np.max(timestamp_tokens - tokenizer.timestamp_begin) * precision) * SAMPLE_RATE + previous_audio_view.actual_start
                     max_possible_delay = (audio_view.actual_end - displayed_sample_time) / SAMPLE_RATE
                     print(f"Delay: {max_possible_delay}")
-                    window = delay_to_window(max_possible_delay)
+                    window = get_window(max_possible_delay)
                     audio_view = audio_view.get_latest_samples(int(window * SAMPLE_RATE))
 
             if isinstance(previous_tokens, np.ndarray):
@@ -481,8 +489,6 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                     timestamps_in_sec_relative_to_sequence_start = (all_tokens[timestamp_tokens]-tokenizer.timestamp_begin) * precision
                     start_timestamps_in_sec_relative_to_sequence_start = timestamps_in_sec_relative_to_sequence_start[0::2]
                     end_timestamps_in_sec_relative_to_sequence_start = timestamps_in_sec_relative_to_sequence_start[1::2]
-
-                    
 
                     start_timestamps_in_samples = (start_timestamps_in_sec_relative_to_sequence_start * SAMPLE_RATE + previous_audio_view.actual_start).astype(np.int64)
                      
@@ -508,10 +514,11 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                     else:
                         new_all_tokens = np.tile(np.array(list(tokenizer.sot_sequence)), [all_tokens.shape[0],1])
                     all_tokens = torch.tensor(new_all_tokens)
+                    all_tokens = all_tokens.repeat([beam_size, 1]).to(device)
+                    sequence_lens = np.tile(np.array(all_tokens.shape[1], dtype=np.int64), beam_size)
             else:
-                all_tokens = torch.tensor(list(tokenizer.sot_sequence)).repeat([1, 1])
-
-            all_tokens = all_tokens.to(device)
+                all_tokens = torch.tensor(list(tokenizer.sot_sequence)).repeat([beam_size, 1]).to(device)
+                sequence_lens: np.ndarray = np.tile(np.array(len(tokenizer.sot_sequence), dtype=np.int64), beam_size)
 
             mel_input = pad_or_trim(audio_view.samples, length=N_SAMPLES)
             mel = log_mel_spectrogram(mel_input, n_mels=n_mels).to(device)
@@ -571,6 +578,11 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
             )
 
             print("Start decoding...")
+
+            all_finished_sequences = None
+            beam_sum_scores = np.tile(np.array(0.0, dtype=np.int64), beam_size)
+            sum_logprobs: torch.Tensor = torch.zeros(all_tokens.shape[0], device=audio_features.device)
+            no_speech_probs = [np.nan] * all_tokens.shape[0]
             for i in range(sample_len):
                 if i == 0:
                     input_token = all_tokens
@@ -581,38 +593,149 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                     before = time.time()
                     logits = model.decoder(input_token, audio_features, kv_cache) # 1st run without full token, and no token th
                     decoder_time_span = time.time() - before
-                logits = logits[:, -1]
+                if i == 0 and tokenizer.no_speech is not None:
+                    sot_index = list(tokenizer.sot_sequence).index(tokenizer.sot)
+                    probs_at_sot = logits[:, sot_index, :].float().softmax(dim=-1)
+                    no_speech_probs = probs_at_sot[:, tokenizer.no_speech].tolist()
+                    pass
+                if i == 0:
+                    logits = torch.stack([logits[i, s, :] for i, s in zip(range(logits.shape[0]), sequence_lens-1)], dim=0)
+                else:
+                    logits = logits[:,-1,:]
 
                 for logit_filter in logit_filters:
-                    logit_filter.apply(logits, input_token)
+                    logit_filter.apply(logits, input_token, sequence_lens)
 
-                token = torch.argmax(logits, dim=-1, keepdim=True)
-                all_tokens = torch.concat([all_tokens, token], dim=-1)
+                def rearrange_kv_cache(source_indices):
+                    key_modules = [block.attn.key for block in model.decoder.blocks]
+                    value_modules = [block.attn.value for block in model.decoder.blocks]
+                    kv_modules = key_modules + value_modules
+                    if source_indices != list(range(len(source_indices))):
+                        for module in kv_modules:
+                            # update the key/value cache to contain the selected sequences
+                            kv_cache[module] = kv_cache[module][source_indices].detach()
 
+                # TODO (cjj19970505@live.cn)
+                # Might need to change the cumulative log probabilitie logit, to mean log probabilitie
+                # because we have different length in a batch now.
+                # adding might be unfair, it makes result bias towards longer outputs.
+                
+                def beam_update(tokens: torch.Tensor, sequence_len: np.ndarray, logits: torch.Tensor, sum_logprobs: torch.Tensor):
+                    nonlocal all_finished_sequences
+                    
+                    patience = 1.0
+                    max_candidates: int = round(beam_size * patience)
+                    
+                    import torch.nn.functional as F
+                    n_audio = tokens.shape[0] // beam_size
+
+                    if all_finished_sequences is None:
+                        all_finished_sequences = [{} for _ in range(n_audio)]
+                    
+                    logprobs = F.log_softmax(logits.float(), dim=-1)
+                    next_tokens, source_indices, finished_sequences = [],[],[]
+                    for i in range(n_audio):
+                        scores, sources, finished = {},{},{}
+                        
+                        # STEP 1: calculate the cumulative log probabilities for possible candidates
+                        for j in range(beam_size):
+                            idx = i * beam_size +  j
+                            prefix = tokens[idx][:sequence_len[idx]].tolist()
+                            for logprob, token in zip(*logprobs[idx].topk(beam_size + 1)):
+                                new_logprob = (sum_logprobs[idx] + logprob).item()
+                                sequence = tuple(prefix + [token.item()])
+                                scores[sequence] = new_logprob
+                                sources[sequence] = idx
+                        
+                        saved = 0
+                        for sequence in sorted(scores, key=scores.get, reverse=True):
+                            if sequence[-1] == tokenizer.eot:
+                                finished[sequence] = scores[sequence]
+                            else:
+                                sum_logprobs[len(next_tokens)] = scores[sequence]
+                                next_tokens.append(sequence)
+                                source_indices.append(sources[sequence])
+                                sequence_len[saved] = len(sequence)
+                                saved += 1
+                                if saved == beam_size:
+                                    break
+                        finished_sequences.append(finished)
+
+                    # TODO
+                    # Might need to change this, as every sequence in next_tokens might have different length.
+                    tokens = torch.tensor(next_tokens, device=tokens.device)
+                    rearrange_kv_cache(source_indices)
+
+                    for previously_finished, newly_finished in zip(all_finished_sequences, finished_sequences):
+                        for seq in sorted(newly_finished, key=newly_finished.get, reverse=True):
+                            if len(previously_finished) >= max_candidates:
+                                break
+                            previously_finished[seq] = newly_finished[seq]
+                    
+                    # mark as completed if all audio has enough number of samples
+                    completed = all(
+                        len(sequences) >= max_candidates
+                        for sequences in all_finished_sequences
+                    )
+
+                    return tokens, completed
+
+                all_tokens, enough_beam_completed = beam_update(all_tokens, sequence_lens, logits, sum_logprobs)
                 decoded_token_batches = [tokenizer.decode_with_timestamps(token_batch) for token_batch in all_tokens.tolist()]
 
                 for batch in decoded_token_batches:
                     print(f"({decoder_time_span}){batch}")
 
-                any_sequence_ended = (all_tokens[:, -1] == tokenizer.eot).any().sum().item() > 0
                 interval = time.time() - start_time
-                if any_sequence_ended:
+
+                
+                if enough_beam_completed:
                     break
 
                 if (interval >= reencode_interval):
-                    
-                    new_audio_view = recorder.get_latest_samples(request_window)
-
-                    thread_hold = 1e-3
-                    if new_audio_view.actual_start < audio_view.actual_end:
-                        if np.max(np.abs(new_audio_view.samples[(audio_view.actual_end - new_audio_view.actual_start) :])).item() < thread_hold:
-                            print("No sound, Waiting....")
-                        else:
-                            break
-
-            previous_audio_view = audio_view
-            previous_tokens = all_tokens.cpu().numpy()
+                    break
             
+            candidate_sequences = {}
+            ave_logprobs_of_running_sequence = sum_logprobs.cpu().numpy()
+            all_tokens_numpy = all_tokens.cpu().numpy()
+            for i in range(all_tokens.shape[0]):
+                sequence = tuple(all_tokens_numpy[i,:sequence_lens[i]].tolist())
+                score = ave_logprobs_of_running_sequence[i]
+                candidate_sequences[sequence] = score
+
+            for finished_sequences in all_finished_sequences:
+                for sequence in finished_sequences:
+                    candidate_sequences[sequence] = finished_sequences[sequence]
+            
+            sorted_candidates = sorted(candidate_sequences, key=candidate_sequences.get, reverse=True)
+
+            texts: List[str] = [tokenizer.decode(t).strip() for t in sorted_candidates]
+            
+            logprob_threshold = 1.0
+            no_speech_threshold = 0.6
+            compression_ratio_threshold = 2.4
+
+            no_one_pass_compress_rate_test = True
+
+            compression_ratios = [compression_ratio(text) for text in texts]
+            compress_rate_pass_index = 0
+            for compress_rate_pass_index, cr in enumerate(compression_ratios):
+                if cr > compression_ratio_threshold:
+                    continue
+                else:
+                    no_one_pass_compress_rate_test = False
+                    break
+
+            should_skip = no_one_pass_compress_rate_test or (no_speech_probs[0] > no_speech_threshold and candidate_sequences[sorted_candidates[compress_rate_pass_index]] <= logprob_threshold)
+
+            if not should_skip:
+                previous_tokens = np.array(sorted_candidates[compress_rate_pass_index]).reshape(1,-1)
+                previous_audio_view = audio_view
+
+            if should_skip:
+                print("------SSSSSKKKKIIIIPPP------")
+
+
             for hook in hooks:
                 hook.remove()
             

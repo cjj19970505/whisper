@@ -438,16 +438,21 @@ class SuppressBlank(LogitFilter):
         self.tokenizer = tokenizer
         self.sample_begin = sample_begin
 
-    def apply(self, logits: Tensor, tokens: Tensor):
-        if tokens.shape[1] == self.sample_begin:
-            logits[:, self.tokenizer.encode(" ") + [self.tokenizer.eot]] = -np.inf
+    def apply(self, logits: Tensor, tokens: Tensor, sequence_lens:np.ndarray=None):
+        if isinstance(sequence_lens, np.ndarray):
+            for i in range(logits.shape[0]):
+                if sequence_lens[i] == self.sample_begin:
+                    logits[i, self.tokenizer.encode(" ") + [self.tokenizer.eot]] = -np.inf
+        else:
+            if tokens.shape[1] == self.sample_begin:
+                logits[:, self.tokenizer.encode(" ") + [self.tokenizer.eot]] = -np.inf
 
 
 class SuppressTokens(LogitFilter):
     def __init__(self, suppress_tokens: Sequence[int]):
         self.suppress_tokens = list(suppress_tokens)
 
-    def apply(self, logits: Tensor, tokens: Tensor):
+    def apply(self, logits: Tensor, tokens: Tensor, sequence_lens:np.ndarray=None):
         logits[:, self.suppress_tokens] = -np.inf
 
 
@@ -462,14 +467,17 @@ class ApplyTimestampRules(LogitFilter):
         self.sample_begin = sample_begin
         self.max_initial_timestamp_index = max_initial_timestamp_index
 
-    def apply(self, logits: Tensor, tokens: Tensor):
+    def apply(self, logits: Tensor, tokens: Tensor, sequence_lens:np.ndarray=None):
         # suppress <|notimestamps|> which is handled by without_timestamps
         if self.tokenizer.no_timestamps is not None:
             logits[:, self.tokenizer.no_timestamps] = -np.inf
 
         # timestamps have to appear in pairs, except directly before EOT; mask logits accordingly
         for k in range(tokens.shape[0]):
-            sampled_tokens = tokens[k, self.sample_begin :]
+            if not isinstance(sequence_lens, np.ndarray):
+                sampled_tokens = tokens[k, self.sample_begin :]
+            else:
+                sampled_tokens = tokens[k, self.sample_begin : sequence_lens[k]]
             seq = [t for t in sampled_tokens.tolist()]
             last_was_timestamp = (
                 len(seq) >= 1 and seq[-1] >= self.tokenizer.timestamp_begin
@@ -496,16 +504,29 @@ class ApplyTimestampRules(LogitFilter):
                     timestamp_last = timestamps[-1] + 1
                 logits[k, self.tokenizer.timestamp_begin : timestamp_last] = -np.inf
 
-        if tokens.shape[1] == self.sample_begin:
-            # suppress generating non-timestamp tokens at the beginning
-            logits[:, : self.tokenizer.timestamp_begin] = -np.inf
+        if not isinstance(sequence_lens, np.ndarray):
+            if tokens.shape[1] == self.sample_begin:
+                # suppress generating non-timestamp tokens at the beginning
+                logits[:, : self.tokenizer.timestamp_begin] = -np.inf
 
-            # apply the `max_initial_timestamp` option
-            if self.max_initial_timestamp_index is not None:
-                last_allowed = (
-                    self.tokenizer.timestamp_begin + self.max_initial_timestamp_index
-                )
-                logits[:, last_allowed + 1 :] = -np.inf
+                # apply the `max_initial_timestamp` option
+                if self.max_initial_timestamp_index is not None:
+                    last_allowed = (
+                        self.tokenizer.timestamp_begin + self.max_initial_timestamp_index
+                    )
+                    logits[:, last_allowed + 1 :] = -np.inf
+        else:
+            for i in range(tokens.shape[0]):
+                if sequence_lens[i] == self.sample_begin:
+                    # suppress generating non-timestamp tokens at the beginning
+                    logits[i, : self.tokenizer.timestamp_begin] = -np.inf
+
+                    # apply the `max_initial_timestamp` option
+                    if self.max_initial_timestamp_index is not None:
+                        last_allowed = (
+                            self.tokenizer.timestamp_begin + self.max_initial_timestamp_index
+                        )
+                        logits[i, last_allowed + 1 :] = -np.inf
 
         # if sum of probability over timestamps is above any other token, sample timestamp
         logprobs = F.log_softmax(logits.float(), dim=-1)
