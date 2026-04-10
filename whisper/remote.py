@@ -13,6 +13,7 @@ from .serving import (
     EMBED_AUDIO_PATH,
     LOGITS_PATH,
     MODEL_INFO_PATH,
+    REARRANGE_KV_CACHE_PATH,
     decode_array_bundle,
     encode_array_bundle,
     normalize_endpoint,
@@ -55,6 +56,19 @@ def _request_json(endpoint: str, path: str, *, timeout: float = 30.0) -> dict:
     return json.loads(payload.decode("utf-8"))
 
 
+class RemoteKvCacheInference(FullSequenceInference):
+    def rearrange_kv_cache(self, source_indices) -> None:
+        _request_bytes(
+            self.model.endpoint,
+            REARRANGE_KV_CACHE_PATH,
+            method="POST",
+            payload=encode_array_bundle(
+                source_indices=np.asarray(source_indices, dtype=np.int64)
+            ),
+            timeout=self.model.timeout,
+        )
+
+
 class RemoteWhisper:
     def __init__(self, endpoint: str, *, timeout: float = 300.0):
         self.endpoint = normalize_endpoint(endpoint)
@@ -64,9 +78,18 @@ class RemoteWhisper:
         model_info = _request_json(self.endpoint, MODEL_INFO_PATH)
         self.dims = ModelDimensions(**model_info["dims"])
         self.server_device = model_info["device"]
+        self.server_model_mode = model_info.get("model_mode")
         self.input_dtype = model_info.get("input_dtype", "float32")
         self.supports_client_fp16 = self.input_dtype == "float16"
         self.supports_word_timestamps = False
+        self.uses_decoder_self_attention_kv_cache = model_info.get(
+            "decoder_self_attention_kv_cache",
+            model_info.get("dual_decoder_self_attention_pipeline", False),
+        )
+        self.uses_split_decoder_self_attention_pipeline = model_info.get(
+            "split_decoder_self_attention_pipeline",
+            model_info.get("dual_decoder_self_attention_pipeline", False),
+        )
 
     @property
     def device(self) -> torch.device:
@@ -109,6 +132,8 @@ class RemoteWhisper:
         return torch.from_numpy(np.array(payload["logits"], copy=True))
 
     def create_inference(self, initial_token_length: int) -> FullSequenceInference:
+        if self.uses_decoder_self_attention_kv_cache:
+            return RemoteKvCacheInference(self, initial_token_length)
         return FullSequenceInference(self, initial_token_length)
 
     detect_language = detect_language_function

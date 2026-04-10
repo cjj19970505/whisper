@@ -583,7 +583,14 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
             beam_sum_scores = np.tile(np.array(0.0, dtype=np.int64), beam_size)
             sum_logprobs: torch.Tensor = torch.zeros(all_tokens.shape[0], device=audio_features.device)
             no_speech_probs = [np.nan] * all_tokens.shape[0]
+
+            logprob_threshold = 1.0
+            no_speech_threshold = 0.6
+            # compression_ratio_threshold = 2.4
+            compression_ratio_threshold = 1.5
+
             for i in range(sample_len):
+                sample_start = time.time()
                 if i == 0:
                     input_token = all_tokens
                 else:
@@ -683,50 +690,47 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                 all_tokens, enough_beam_completed = beam_update(all_tokens, sequence_lens, logits, sum_logprobs)
                 decoded_token_batches = [tokenizer.decode_with_timestamps(token_batch) for token_batch in all_tokens.tolist()]
 
-                for batch in decoded_token_batches:
-                    print(f"({decoder_time_span}){batch}")
+                # for batch in decoded_token_batches:
+                #     print(f"({decoder_time_span}){batch}")
 
                 interval = time.time() - start_time
 
+                candidate_sequences = {}
+                ave_logprobs_of_running_sequence = sum_logprobs.cpu().numpy()
+                all_tokens_numpy = all_tokens.cpu().numpy()
+                for i in range(all_tokens.shape[0]):
+                    sequence = tuple(all_tokens_numpy[i,:sequence_lens[i]].tolist())
+                    score = ave_logprobs_of_running_sequence[i]
+                    candidate_sequences[sequence] = score
+
+                for finished_sequences in all_finished_sequences:
+                    for sequence in finished_sequences:
+                        candidate_sequences[sequence] = finished_sequences[sequence]
+
+                sorted_candidates = sorted(candidate_sequences, key=candidate_sequences.get, reverse=True)
+                texts: List[str] = [tokenizer.decode(t).strip() for t in sorted_candidates]
+
+                no_one_pass_compress_rate_test = True
+                compression_ratios = [compression_ratio(text) for text in texts]
+                compress_rate_pass_index = 0
+                for compress_rate_pass_index, cr in enumerate(compression_ratios):
+                    if cr > compression_ratio_threshold:
+                        continue
+                    else:
+                        no_one_pass_compress_rate_test = False
+                        break
+
+                should_skip = no_one_pass_compress_rate_test or (no_speech_probs[0] > no_speech_threshold and candidate_sequences[sorted_candidates[compress_rate_pass_index]] <= logprob_threshold)
                 
+                if not should_skip:
+                    print(f"({decoder_time_span})({time.time()-sample_start}){texts[0]}")
+
                 if enough_beam_completed:
                     break
 
                 if (interval >= reencode_interval):
                     break
-            
-            candidate_sequences = {}
-            ave_logprobs_of_running_sequence = sum_logprobs.cpu().numpy()
-            all_tokens_numpy = all_tokens.cpu().numpy()
-            for i in range(all_tokens.shape[0]):
-                sequence = tuple(all_tokens_numpy[i,:sequence_lens[i]].tolist())
-                score = ave_logprobs_of_running_sequence[i]
-                candidate_sequences[sequence] = score
 
-            for finished_sequences in all_finished_sequences:
-                for sequence in finished_sequences:
-                    candidate_sequences[sequence] = finished_sequences[sequence]
-            
-            sorted_candidates = sorted(candidate_sequences, key=candidate_sequences.get, reverse=True)
-
-            texts: List[str] = [tokenizer.decode(t).strip() for t in sorted_candidates]
-            
-            logprob_threshold = 1.0
-            no_speech_threshold = 0.6
-            compression_ratio_threshold = 2.4
-
-            no_one_pass_compress_rate_test = True
-
-            compression_ratios = [compression_ratio(text) for text in texts]
-            compress_rate_pass_index = 0
-            for compress_rate_pass_index, cr in enumerate(compression_ratios):
-                if cr > compression_ratio_threshold:
-                    continue
-                else:
-                    no_one_pass_compress_rate_test = False
-                    break
-
-            should_skip = no_one_pass_compress_rate_test or (no_speech_probs[0] > no_speech_threshold and candidate_sequences[sorted_candidates[compress_rate_pass_index]] <= logprob_threshold)
 
             if not should_skip:
                 previous_tokens = np.array(sorted_candidates[compress_rate_pass_index]).reshape(1,-1)

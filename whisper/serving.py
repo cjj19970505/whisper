@@ -14,6 +14,7 @@ DETECT_LANGUAGE_PATH = f"{API_PREFIX}/detect-language"
 DECODE_PATH = f"{API_PREFIX}/decode"
 EMBED_AUDIO_PATH = f"{API_PREFIX}/embed-audio"
 LOGITS_PATH = f"{API_PREFIX}/logits"
+REARRANGE_KV_CACHE_PATH = f"{API_PREFIX}/rearrange-kv-cache"
 
 
 def normalize_endpoint(endpoint: str) -> str:
