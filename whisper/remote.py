@@ -48,7 +48,9 @@ def _request_bytes(
             f"remote whisper request failed with HTTP {exc.code}: {details}"
         ) from exc
     except urllib.error.URLError as exc:
-        raise RuntimeError(f"failed to reach remote whisper endpoint {endpoint}: {exc}") from exc
+        raise RuntimeError(
+            f"failed to reach remote whisper endpoint {endpoint} within {timeout:.1f}s: {exc}"
+        ) from exc
 
 
 def _request_json(endpoint: str, path: str, *, timeout: float = 30.0) -> dict:

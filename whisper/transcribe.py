@@ -586,6 +586,7 @@ def cli():
     parser.add_argument("--model_dir", type=str, default=None, help="the path to save model files; uses ~/.cache/whisper by default")
     parser.add_argument("--device", default="cuda" if torch.cuda.is_available() else "cpu", help="device to use for PyTorch inference")
     parser.add_argument("--model_endpoint", type=str, default=None, help="connect to a remote Whisper model server instead of loading a local PyTorch model, e.g. 127.0.0.1:8080")
+    parser.add_argument("--model_endpoint_timeout", type=float, default=300.0, help="timeout in seconds for each remote Whisper model server request")
     parser.add_argument("--output_dir", "-o", type=str, default=".", help="directory to save the outputs")
     parser.add_argument("--output_format", "-f", type=str, default="all", choices=["txt", "vtt", "srt", "tsv", "json", "all"], help="format of the output file; if not specified, all available formats will be produced")
     parser.add_argument("--verbose", type=str2bool, default=True, help="whether to print out the progress and debug messages")
@@ -629,6 +630,7 @@ def cli():
     output_format: str = args.pop("output_format")
     device: str = args.pop("device")
     model_endpoint: Optional[str] = args.pop("model_endpoint")
+    model_endpoint_timeout: float = args.pop("model_endpoint_timeout")
     os.makedirs(output_dir, exist_ok=True)
 
     if not model_endpoint:
@@ -671,7 +673,7 @@ def cli():
     if model_endpoint:
         from .remote import load_remote_model
 
-        model = load_remote_model(model_endpoint)
+        model = load_remote_model(model_endpoint, timeout=model_endpoint_timeout)
     else:
         from . import load_model
 
