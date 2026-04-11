@@ -1,5 +1,6 @@
 import argparse
 import os
+import sys
 import threading
 import time
 import warnings
@@ -246,6 +247,195 @@ class AudioSampleBuffer:
         return self.get_samples(requested_start, requested_end)
 
 
+@dataclass(frozen=True)
+class DisplaySegment:
+    start: float
+    end: Optional[float]
+    text: str
+
+
+class DecodedTokenDisplayManager:
+    _GREEN = "\x1b[32m"
+    _YELLOW = "\x1b[33m"
+    _RED = "\x1b[31m"
+    _RESET = "\x1b[0m"
+    _TIME_EPSILON = 1e-6
+
+    def __init__(self, tokenizer: Tokenizer, sample_begin: int, precision: float):
+        self._tokenizer = tokenizer
+        self._sample_begin = sample_begin
+        self._precision = precision
+        self._live_line_count = 0
+        self._last_live_lines: tuple[str, ...] = ()
+        self._last_committed_end: Optional[float] = None
+
+    def clear_live(self) -> None:
+        if self._live_line_count == 0:
+            return
+
+        for _ in range(self._live_line_count):
+            sys.stdout.write("\x1b[1A\r\x1b[2K")
+
+        sys.stdout.flush()
+        self._live_line_count = 0
+        self._last_live_lines = ()
+
+    def commit_fixed_tokens(self, tokens: Union[np.ndarray, Sequence[int]], window_start_sample: int) -> None:
+        segments = self._filter_new_fixed_segments(
+            self._build_segments(tokens, window_start_sample, include_provisional=False)
+        )
+        lines = tuple(self._format_segment(segment) for segment in segments)
+        if not lines:
+            return
+
+        self.clear_live()
+        for line in lines:
+            print(line)
+
+        self._last_committed_end = segments[-1].end
+
+    def render_live_tokens(
+        self,
+        tokens: Union[np.ndarray, Sequence[int]],
+        window_start_sample: int,
+        *,
+        color: str = "yellow",
+    ) -> None:
+        segments = self._filter_live_segments(
+            self._build_segments(tokens, window_start_sample, include_provisional=True)
+        )
+        lines = tuple(self._format_segment(segment) for segment in segments)
+        if not lines:
+            self.clear_live()
+            return
+
+        if lines == self._last_live_lines:
+            return
+
+        color_prefix = {
+            "green": self._GREEN,
+            "yellow": self._YELLOW,
+            "red": self._RED,
+        }.get(color, self._YELLOW)
+
+        self.clear_live()
+        for line in lines:
+            sys.stdout.write(f"{color_prefix}{line}{self._RESET}\n")
+
+        sys.stdout.flush()
+        self._live_line_count = len(lines)
+        self._last_live_lines = lines
+
+    def _filter_new_fixed_segments(self, segments: List[DisplaySegment]) -> List[DisplaySegment]:
+        if self._last_committed_end is None:
+            return segments
+
+        return [
+            segment
+            for segment in segments
+            if segment.end is not None and segment.end > self._last_committed_end + self._TIME_EPSILON
+        ]
+
+    def _filter_live_segments(self, segments: List[DisplaySegment]) -> List[DisplaySegment]:
+        if self._last_committed_end is None:
+            return segments
+
+        filtered_segments: List[DisplaySegment] = []
+        for segment in segments:
+            if segment.end is None:
+                if segment.start >= self._last_committed_end - self._TIME_EPSILON:
+                    filtered_segments.append(segment)
+                continue
+
+            if segment.end <= self._last_committed_end + self._TIME_EPSILON:
+                continue
+            if segment.start < self._last_committed_end - self._TIME_EPSILON:
+                continue
+            filtered_segments.append(segment)
+
+        return filtered_segments
+
+    def _build_lines(
+        self,
+        tokens: Union[np.ndarray, Sequence[int]],
+        window_start_sample: int,
+        *,
+        include_provisional: bool,
+    ) -> List[str]:
+        return [
+            self._format_segment(segment)
+            for segment in self._build_segments(
+                tokens,
+                window_start_sample,
+                include_provisional=include_provisional,
+            )
+        ]
+
+    def _build_segments(
+        self,
+        tokens: Union[np.ndarray, Sequence[int]],
+        window_start_sample: int,
+        *,
+        include_provisional: bool,
+    ) -> List[DisplaySegment]:
+        token_array = np.asarray(tokens, dtype=np.int64)
+        if token_array.ndim == 2:
+            token_array = token_array[0]
+
+        generated_tokens = [
+            int(token)
+            for token in token_array[self._sample_begin :]
+            if int(token) != self._tokenizer.eot
+        ]
+        if not generated_tokens:
+            return []
+
+        base_time = window_start_sample / SAMPLE_RATE
+        segments: List[DisplaySegment] = []
+        current_start: Optional[float] = None
+        current_text_tokens: List[int] = []
+
+        for token in generated_tokens:
+            if token >= self._tokenizer.timestamp_begin:
+                timestamp_time = (token - self._tokenizer.timestamp_begin) * self._precision + base_time
+                if current_start is None:
+                    current_start = timestamp_time
+                    continue
+
+                text = self._tokenizer.decode(current_text_tokens).strip()
+                segments.append(DisplaySegment(start=current_start, end=timestamp_time, text=text))
+                current_start = None
+                current_text_tokens = []
+                continue
+
+            if token < self._tokenizer.eot:
+                current_text_tokens.append(token)
+
+        if current_start is not None:
+            if include_provisional:
+                segments.append(
+                    DisplaySegment(
+                        start=current_start,
+                        end=None,
+                        text=self._tokenizer.decode(current_text_tokens).strip(),
+                    )
+                )
+
+        if include_provisional:
+            return [segment for segment in segments if segment.text or segment.end is None]
+
+        return [segment for segment in segments if segment.end is not None and segment.text]
+
+    @staticmethod
+    def _format_segment(segment: DisplaySegment) -> str:
+        if segment.end is None:
+            prefix = f"[{format_timestamp(segment.start)} --> ...]"
+        else:
+            prefix = f"[{format_timestamp(segment.start)} --> {format_timestamp(segment.end)}]"
+
+        return prefix if not segment.text else f"{prefix} {segment.text}"
+
+
 class LoopbackRecorder:
     def __init__(
         self,
@@ -454,9 +644,11 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
     reencode_interval = 1.5
     tolerable_delay = 3
     request_window = N_SAMPLES
+    sample_begin = len(tokenizer.sot_sequence)
     precision = CHUNK_LENGTH / model.dims.n_audio_ctx
+    display_manager = DecodedTokenDisplayManager(tokenizer, sample_begin, precision)
 
-    beam_size = 3
+    beam_size = 5
 
     def get_window(delay: float) -> float:
         if delay > tolerable_delay:
@@ -470,14 +662,19 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
         
         previous_audio_view:AudioSampleView|None = None
         while True:
+            display_manager.clear_live()
             start_time = time.time()
+            current_delay = 0.0
             audio_view:AudioSampleView = recorder.get_latest_samples(request_window)
+            if previous_audio_view is not None:
+                audio_view = audio_view.get_from(previous_audio_view.actual_start)
             if isinstance(previous_tokens, np.ndarray):
                 timestamp_tokens = previous_tokens[previous_tokens >= tokenizer.timestamp_begin]
                 if timestamp_tokens.shape[0] > 0:
                     displayed_sample_time = (np.max(timestamp_tokens - tokenizer.timestamp_begin) * precision) * SAMPLE_RATE + previous_audio_view.actual_start
                     max_possible_delay = (audio_view.actual_end - displayed_sample_time) / SAMPLE_RATE
-                    print(f"Delay: {max_possible_delay}")
+                    current_delay = float(max_possible_delay)
+                    # print(f"Delay: {max_possible_delay}")
                     window = get_window(max_possible_delay)
                     audio_view = audio_view.get_latest_samples(window)
 
@@ -512,6 +709,8 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                         vvv[(start_timestamps_in_samples > audio_view.actual_end) | (start_timestamps_in_samples < audio_view.actual_start)] = np.iinfo(np.int32).max
 
                         new_start_token_indice = timestamp_token_indices[1][np.argmin(np.abs(start_timestamps_in_samples - keep_scale_t))*2]
+                        fixed_tokens = all_tokens[:, :new_start_token_indice]
+                        display_manager.commit_fixed_tokens(fixed_tokens, previous_audio_view.actual_start)
                         start_timestamp_offset = all_tokens[:, new_start_token_indice] - tokenizer.timestamp_begin
 
                         new_all_tokens = np.tile(np.array(list(tokenizer.sot_sequence)), [all_tokens.shape[0],1])
@@ -523,6 +722,7 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                         audio_view = audio_view.get_from(new_audio_view_start)
                         
                     else:
+                        display_manager.commit_fixed_tokens(all_tokens, previous_audio_view.actual_start)
                         new_all_tokens = np.tile(np.array(list(tokenizer.sot_sequence)), [all_tokens.shape[0],1])
                     all_tokens = torch.tensor(new_all_tokens)
                     all_tokens = all_tokens.repeat([beam_size, 1])
@@ -539,7 +739,7 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                 before = time.time()
                 audio_features = model.encoder(mel)
                 encoder_time_span = time.time() - before
-                print(f"Encoder time took: {encoder_time_span}")
+                # print(f"Encoder time took: {encoder_time_span}")
 
             sample_len = model.dims.n_text_ctx
             kv_cache, hooks = model.install_kv_cache_hooks()
@@ -572,7 +772,6 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                     suppress_tokens.append(tokenizer.no_speech)
                 return tuple(sorted(set(suppress_tokens)))
 
-            sample_begin = len(tokenizer.sot_sequence)
             logit_filters = []
             logit_filters.append(SuppressBlank(tokenizer, sample_begin))
             logit_filters.append(SuppressTokens(_get_suppress_tokens()))
@@ -585,16 +784,17 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                 )
             )
 
-            print("Start decoding...")
+            # print("Start decoding...")
 
             finished_sequences: Dict[Tuple[int, ...], float] = {}
+            finished_no_speech_probs: Dict[Tuple[int, ...], float] = {}
             sum_logprobs: torch.Tensor = torch.zeros(all_tokens.shape[0], device=audio_features.device)
             no_speech_probs = [np.nan] * all_tokens.shape[0]
 
-            logprob_threshold = 1.0
+            logprob_threshold = -1.0
             no_speech_threshold = 0.6
             # compression_ratio_threshold = 2.4
-            compression_ratio_threshold = 1.5
+            compression_ratio_threshold = 2.4
 
             def normalized_sequence_score(sequence: Sequence[int], sum_logprob: float) -> float:
                 generated_token_count = max(1, len(sequence) - sample_begin)
@@ -641,8 +841,6 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                 token_history = all_tokens.cpu()
 
                 stage_timings["copy_to_cpu"] = time.perf_counter() - stage_start
-                print(f"Copy to cpu time: {stage_timings['copy_to_cpu']}")
-
                 stage_start = time.perf_counter()
                 for logit_filter in logit_filters:
                     filter_stage_start = time.perf_counter()
@@ -659,8 +857,8 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                             # update the key/value cache to contain the selected sequences
                             kv_cache[module] = kv_cache[module][source_indices].detach()
                 
-                def beam_update(tokens: torch.Tensor, logits: torch.Tensor, sum_logprobs: torch.Tensor):
-                    nonlocal finished_sequences
+                def beam_update(tokens: torch.Tensor, logits: torch.Tensor, sum_logprobs: torch.Tensor, no_speech_probs: List[float]):
+                    nonlocal finished_sequences, finished_no_speech_probs
                     
                     patience = 1.0
                     max_candidates: int = round(beam_size * patience)
@@ -699,20 +897,21 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                             [scores[sequence] for sequence in next_tokens],
                             device=sum_logprobs.device,
                         )
+                        no_speech_probs = [no_speech_probs[sources[sequence]] for sequence in next_tokens]
 
                     for seq in sorted(newly_finished, key=newly_finished.get, reverse=True):
                         if len(finished_sequences) >= max_candidates:
                             break
                         finished_sequences[seq] = newly_finished[seq]
+                        finished_no_speech_probs[seq] = no_speech_probs[sources[seq]]
 
                     completed = len(finished_sequences) >= max_candidates or not next_tokens
 
-                    return tokens, sum_logprobs, completed
+                    return tokens, sum_logprobs, no_speech_probs, completed
                 
                 before_beam_update = time.perf_counter()
-                all_tokens, sum_logprobs, enough_beam_completed = beam_update(all_tokens, logits, sum_logprobs)
+                all_tokens, sum_logprobs, no_speech_probs, enough_beam_completed = beam_update(all_tokens, logits, sum_logprobs, no_speech_probs)
                 stage_timings["beam_update"] = time.perf_counter() - before_beam_update
-                print(f"Beam update took: {stage_timings['beam_update']}")
 
                 interval = time.time() - start_time
 
@@ -720,15 +919,23 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
 
                 stage_start = time.perf_counter()
                 candidate_sequences = {}
-                normalized_running_scores = sum_logprobs.cpu().numpy()
-                all_tokens_numpy = all_tokens.cpu().numpy()
-                for candidate_index in range(all_tokens.shape[0]):
-                    sequence = tuple(all_tokens_numpy[candidate_index].tolist())
-                    score = normalized_sequence_score(sequence, normalized_running_scores[candidate_index])
-                    candidate_sequences[sequence] = score
+                candidate_no_speech_probs: Dict[Tuple[int, ...], float] = {}
+                
 
                 for sequence, score in finished_sequences.items():
                     candidate_sequences[sequence] = normalized_sequence_score(sequence, score)
+                    candidate_no_speech_probs[sequence] = finished_no_speech_probs.get(sequence, np.nan)
+                
+                normalized_running_scores = sum_logprobs.cpu().numpy()
+                all_tokens_numpy = all_tokens.cpu().numpy()
+                candidate_size = 5
+                for candidate_index in range(all_tokens.shape[0]):
+                    if len(candidate_sequences) >= candidate_size:
+                        break
+                    sequence = tuple(all_tokens_numpy[candidate_index].tolist())
+                    score = normalized_sequence_score(sequence, normalized_running_scores[candidate_index])
+                    candidate_sequences[sequence] = score
+                    candidate_no_speech_probs[sequence] = no_speech_probs[candidate_index]
                 stage_timings["candidate_collection"] = time.perf_counter() - stage_start
 
                 stage_start = time.perf_counter()
@@ -748,10 +955,22 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                         break
                 stage_timings["compression_filter"] = time.perf_counter() - stage_start
 
-                should_skip = no_one_pass_compress_rate_test or (no_speech_probs[0] > no_speech_threshold and candidate_sequences[sorted_candidates[compress_rate_pass_index]] <= logprob_threshold)
+                selected_sequence = sorted_candidates[compress_rate_pass_index]
+                selected_score = candidate_sequences[selected_sequence]
+                selected_no_speech_prob = candidate_no_speech_probs.get(selected_sequence, np.nan)
+                silence_rejection = (
+                    not np.isnan(selected_no_speech_prob)
+                    and selected_no_speech_prob > no_speech_threshold
+                    and selected_score <= logprob_threshold
+                )
+
+                should_skip = no_one_pass_compress_rate_test or silence_rejection
                 
                 if not should_skip:
-                    print(f"({decoder_time_span})({time.perf_counter()-sample_start}){texts[0]}")
+                    subtitle_color = "red" if current_delay > tolerable_delay else "green"
+                    display_manager.render_live_tokens(selected_sequence, audio_view.actual_start, color=subtitle_color)
+                else:
+                    display_manager.clear_live()
                 
                 stage_timings["display"] = time.perf_counter() - before_display_time
                 stage_timings["total"] = time.perf_counter() - sample_start
@@ -777,7 +996,8 @@ def run_realtime_mel(args: argparse.Namespace) -> None:
                 previous_audio_view = audio_view
 
             if should_skip:
-                print("------SSSSSKKKKIIIIPPP------")
+                display_manager.clear_live()
+                # print("------SSSSSKKKKIIIIPPP------")
 
 
             for hook in hooks:
